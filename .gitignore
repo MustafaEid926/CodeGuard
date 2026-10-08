@@ -216,3 +216,22 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ===== Node / Next.js (frontend) =====
+client/node_modules/
+client/.next/
+client/out/
+client/build/
+client/.vercel/
+client/*.tsbuildinfo
+client/next-env.d.ts
+
+# Frontend env files (may contain secrets)
+client/.env
+client/.env*.local
+
+# Node logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*

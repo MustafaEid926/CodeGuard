@@ -23,13 +23,78 @@ export type Conversation = {
 
 const STORAGE_KEY = "codeguard-chats";
 
-const FAKE_REPLIES = [
-  "I am a mock reply. Once your backend is connected, I will respond with real AI.",
-  "Got it. This is a placeholder response from the frontend.",
-  "Working as expected - no backend yet, so I am improvising.",
-  "Good question! Hook up /chat on your server to get real answers.",
-  "Sure - once CodeGuard has a backend, I will be much smarter.",
+const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8001";
+const PROVIDER = process.env.NEXT_PUBLIC_LLM_PROVIDER ?? "google";
+
+async function streamChat(
+  text: string,
+  provider: string,
+  model: string,
+  onDelta: (chunk: string) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await fetch(`${API_URL}/api/v1/llm/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      message: text,
+      history: [],
+      provider,
+      model: model === "auto" ? undefined : model,
+    }),
+    signal,
+  });
+
+  if (!res.ok || !res.body) {
+    throw new Error(`Backend ${res.status}`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let currentEvent = "data";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const events = buffer.split("\n\n");
+    buffer = events.pop() ?? "";
+    for (const ev of events) {
+      for (const line of ev.split("\n")) {
+        if (line.startsWith("event: ")) {
+          currentEvent = line.slice(7).trim();
+        } else if (line.startsWith("data: ")) {
+          const chunk = line.slice(6);
+          const text = safeJsonParse(chunk, chunk);
+          if (currentEvent === "notice") {
+            onDelta(`\nℹ️ ${text}\n`);
+          } else if (currentEvent === "error" || currentEvent === "all-failed") {
+            onDelta(`\n⚠️ ${text}\n`);
+          } else {
+            onDelta(text);
+          }
+        }
+      }
+    }
+    currentEvent = "data";
+  }
+}
+
+function safeJsonParse(text: string, fallback: string): string {
+  try {
+    const value = JSON.parse(text);
+    return typeof value === "string" ? value : text;
+  } catch {
+    return fallback;
+  }
+}
+
+const FALLBACK_REPLIES = [
+  "(Backend unreachable - showing a fallback reply. Start the FastAPI server on port 8001.)",
 ];
+
+export type ModelOption = { provider: string; id: string; label: string };
 
 function newConversation(): Conversation {
   const now = Date.now();
@@ -48,7 +113,14 @@ export default function ChatBox() {
   const [activeMsgId, setActiveMsgId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [models, setModels] = useState<ModelOption[]>([
+    { provider: "auto", id: "auto", label: "Auto (OmniRoute)" },
+  ]);
+  const [selectedModel, setSelectedModel] = useState<string>("auto");
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const abortRef = useRef(false);
+  const signalRef = useRef<AbortController | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
 
   // Load on mount
  useEffect(() => {
@@ -71,6 +143,28 @@ export default function ChatBox() {
   }
   /* eslint-enable react-hooks/set-state-in-effect */
 }, []);
+
+  // Load available models from backend
+  useEffect(() => {
+    fetch(`${API_URL}/api/v1/llm/models`)
+      .then((r) => r.json())
+      .then((json) => {
+        if (json?.data?.length) setModels(json.data);
+      })
+      .catch(() => {});
+  }, []);
+
+  // Close model menu on outside click
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    function onDocClick(e: MouseEvent) {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setModelMenuOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [modelMenuOpen]);
   // Persist on change
   useEffect(() => {
     if (conversations.length === 0) return;
@@ -154,18 +248,43 @@ export default function ChatBox() {
     setLoading(true);
     abortRef.current = false;
 
-    const reply = FAKE_REPLIES[Math.floor(Math.random() * FAKE_REPLIES.length)];
-    const words = reply.split(" ");
+    // Real backend call (SSE stream), with fallback text if backend is down
+    let failed = false;
 
-    for (const w of words) {
-      if (abortRef.current) break;
-      await new Promise((r) => setTimeout(r, 70));
-      updateActive((c) => ({
-        ...c,
-        messages: c.messages.map((m) =>
-          m.id === assistantId ? { ...m, content: m.content + w + " " } : m
-        ),
-      }));
+    try {
+      const controller = new AbortController();
+      signalRef.current = controller;
+      await streamChat(
+        text,
+        models.find((m) => m.id === selectedModel)?.provider ?? "auto",
+        selectedModel,
+        (chunk) => {
+          updateActive((c) => ({
+            ...c,
+            messages: c.messages.map((m) =>
+              m.id === assistantId ? { ...m, content: m.content + chunk } : m
+            ),
+          }));
+        },
+        controller.signal
+      );
+    } catch {
+      failed = true;
+    }
+
+    if (failed || abortRef.current) {
+      const reply = FALLBACK_REPLIES[0];
+      const words = reply.split(" ");
+      for (const w of words) {
+        if (abortRef.current) break;
+        await new Promise((r) => setTimeout(r, 40));
+        updateActive((c) => ({
+          ...c,
+          messages: c.messages.map((m) =>
+            m.id === assistantId ? { ...m, content: m.content + w + " " } : m
+          ),
+        }));
+      }
     }
 
     setLoading(false);
@@ -173,6 +292,7 @@ export default function ChatBox() {
 
   function stop() {
     abortRef.current = true;
+    signalRef.current?.abort();
     setLoading(false);
   }
 
@@ -212,6 +332,36 @@ export default function ChatBox() {
             </h1>
           </div>
           <div className="flex items-center gap-2">
+            <div ref={menuRef} className="relative">
+              <button
+                onClick={() => setModelMenuOpen((o) => !o)}
+                className="px-3 py-1.5 text-sm rounded-lg border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1.5"
+              >
+                {models.find((m) => m.id === selectedModel)?.label ?? "Auto"}
+                <span className="text-xs">▾</span>
+              </button>
+              {modelMenuOpen && (
+                <div className="absolute right-0 mt-2 w-72 max-h-80 overflow-y-auto rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shadow-lg z-50">
+                  {models.map((m) => (
+                    <button
+                      key={m.provider + m.id}
+                      onClick={() => {
+                        setSelectedModel(m.id);
+                        setModelMenuOpen(false);
+                      }}
+                      className={`w-full text-left px-4 py-2 text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800 ${
+                        m.id === selectedModel
+                          ? "text-blue-600 dark:text-blue-400"
+                          : "text-zinc-700 dark:text-zinc-300"
+                      }`}
+                    >
+                      {m.label}
+                      <span className="block text-xs text-zinc-400">{m.provider}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
             <ThemeToggle />
           </div>
         </header>

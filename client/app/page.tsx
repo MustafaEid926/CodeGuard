@@ -1,4 +1,6 @@
 import Link from "next/link";
+import { Suspense } from "react";
+import { SignInButton, SignUpButton, Show, UserButton } from "@clerk/nextjs";
 import ThemeToggle from "@/components/ThemeToggle";
 
 const YEAR = new Date().getFullYear();
@@ -13,6 +15,23 @@ export default function HomePage() {
         </Link>
         <div className="flex items-center gap-3">
           <ThemeToggle />
+          <Suspense>
+            <Show when="signed-out">
+              <SignInButton>
+                <button className="text-sm font-medium text-zinc-700 dark:text-zinc-300 hover:text-blue-600 transition">
+                  Log in
+                </button>
+              </SignInButton>
+              <SignUpButton>
+                <button className="px-4 py-2 rounded-lg bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 transition">
+                  Sign up
+                </button>
+              </SignUpButton>
+            </Show>
+            <Show when="signed-in">
+              <UserButton afterSignOutUrl="/" />
+            </Show>
+          </Suspense>
         </div>
       </nav>
 
@@ -34,20 +53,33 @@ export default function HomePage() {
         </p>
 
         {/* Two buttons */}
-        <div className="flex flex-wrap items-center justify-center gap-3">
-          <Link
-            href="/register"
-            className="px-6 py-3 rounded-lg bg-blue-600 text-white font-medium hover:bg-blue-700 transition"
-          >
-            Get started
-          </Link>
-          <Link
-            href="/login"
-            className="px-6 py-3 rounded-lg border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
-          >
-            Log in
-          </Link>
-        </div>
+        {/* Two buttons — hide sign-up/sign-in when signed in, link to chat instead */}
+        <Suspense>
+          <Show when="signed-out">
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              <SignUpButton>
+                <button className="px-6 py-3 rounded-lg bg-blue-600 text-white font-medium hover:bg-blue-700 transition">
+                  Get started
+                </button>
+              </SignUpButton>
+              <SignInButton>
+                <button className="px-6 py-3 rounded-lg border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition">
+                  Log in
+                </button>
+              </SignInButton>
+            </div>
+          </Show>
+          <Show when="signed-in">
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              <Link
+                href="/chat"
+                className="px-6 py-3 rounded-lg bg-blue-600 text-white font-medium hover:bg-blue-700 transition"
+              >
+                Open CodeGuard
+              </Link>
+            </div>
+          </Show>
+        </Suspense>
       </section>
 
       {/* Features */}

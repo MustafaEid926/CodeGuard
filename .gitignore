@@ -249,3 +249,7 @@ backend/.env
 __pycache__/
 .venv/
 venv/
+
+backend/.env
+backend/data/
+vulnerable_demo.zip

@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+import logging
 
 from app.schemas.common_schema import APIErrorDetail, APIErrorResponse
 from app.services import (
@@ -18,6 +19,7 @@ from app.services import (
     ScanNotFoundError,
 )
 
+logger = logging.getLogger("codeguard.api.exceptions")
 
 def _extract_request_id(request: Request) -> str | None:
     return getattr(request.state, "request_id", None) or request.headers.get(
@@ -123,6 +125,12 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def handle_unexpected_error(
         request: Request, exc: Exception
     ) -> JSONResponse:
+        logger.exception(
+            "Unhandled exception on %s %s (request_id=%s)",
+            request.method,
+            request.url.path,
+            _extract_request_id(request),
+        )
         return _build_error_response(
             request,
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

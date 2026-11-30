@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import inspect
+import os
 from pathlib import Path
+import re
 import shutil
+import subprocess
+import tempfile
 from typing import Any
 import uuid
 
@@ -38,6 +43,35 @@ class RepositoryValidationError(RepositoryServiceError):
 
 class RepositoryIngestionError(RepositoryServiceError):
     """Raised when ZIP extraction, Git cloning, or metadata inspection fails."""
+
+
+# ---------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------
+
+
+def _to_json_safe(value: Any) -> Any:
+    """Recursively convert Path/set/tuple/Pydantic values into PostgreSQL JSONB-safe types."""
+    if hasattr(value, "model_dump"):
+        return _to_json_safe(value.model_dump(mode="json"))
+    if isinstance(value, Path):
+        return _to_json_safe(str(value))
+    if isinstance(value, str):
+        return (
+            value.replace("\x00", "")
+            .encode("utf-8", errors="replace")
+            .decode("utf-8")
+        )
+    if isinstance(value, dict):
+        return {str(_to_json_safe(k)): _to_json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_to_json_safe(item) for item in value]
+    return value
+
+
+def _sanitize_slug(raw_name: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._-")
+    return slug[:120] if slug else "repository"
 
 
 # ---------------------------------------------------------
@@ -109,20 +143,31 @@ class RepositoryService:
             )
         except RepositoryToolError as exc:
             raise RepositoryIngestionError(str(exc)) from exc
+        except RepositoryIngestionError:
+            raise
         except Exception as exc:
             raise RepositoryIngestionError(
                 f"Failed to ingest uploaded ZIP archive '{original_filename}': {exc}"
             ) from exc
 
-        return self._persist_repository(
-            db,
-            project=project,
-            name=derived_name,
-            source_type="zip_upload",
-            source_url=None,
-            default_branch=None,
-            ingestion_info=ingestion_info,
-        )
+        try:
+            return self._persist_repository(
+                db,
+                project=project,
+                name=derived_name,
+                source_type="git_url",
+                source_url=request.source_url,
+                default_branch=ingestion_info.get("default_branch") or request.branch,
+                ingestion_info=ingestion_info,
+            )
+        except Exception:
+            storage_path = ingestion_info.get("storage_path")
+            if storage_path:
+                resolved = Path(str(storage_path)).resolve()
+                allowed_root = self._settings.repository_storage_path.resolve()
+                if resolved.is_relative_to(allowed_root) and resolved != allowed_root:
+                    shutil.rmtree(resolved, ignore_errors=True)
+            raise
 
     def import_git_repository(
         self,
@@ -145,6 +190,8 @@ class RepositoryService:
             )
         except RepositoryToolError as exc:
             raise RepositoryIngestionError(str(exc)) from exc
+        except RepositoryIngestionError:
+            raise
         except Exception as exc:
             raise RepositoryIngestionError(
                 f"Failed to clone Git repository '{request.source_url}': {exc}"
@@ -225,7 +272,10 @@ class RepositoryService:
         if remove_storage_files and storage_path.exists():
             resolved_storage = storage_path.resolve()
             allowed_root = self._settings.repository_storage_path.resolve()
-            if resolved_storage.is_relative_to(allowed_root) and resolved_storage != allowed_root:
+            if (
+                resolved_storage.is_relative_to(allowed_root)
+                and resolved_storage != allowed_root
+            ):
                 shutil.rmtree(resolved_storage, ignore_errors=True)
 
     # ---------------------------------------------------------
@@ -256,27 +306,47 @@ class RepositoryService:
                 "RepositoryTool did not return a valid storage_path."
             )
 
-        metadata_summary = dict(ingestion_info.get("metadata_summary") or {})
+        metadata_summary = _to_json_safe(
+            dict(ingestion_info.get("metadata_summary") or {})
+        )
+
         primary_language = (
             ingestion_info.get("primary_language")
             or metadata_summary.get("primary_language")
         )
+        if not primary_language:
+            languages = metadata_summary.get("languages")
+            if isinstance(languages, dict) and languages:
+                primary_language = max(
+                    languages.items(),
+                    key=lambda kv: int(kv[1]) if isinstance(kv[1], (int, float)) else 0,
+                )[0]
+            elif isinstance(languages, list) and languages:
+                primary_language = str(languages[0])
+
         total_files = int(
             ingestion_info.get("total_files")
             or metadata_summary.get("total_files")
+            or metadata_summary.get("file_count")
             or 0
         )
-        has_tests = bool(
-            ingestion_info.get("has_tests")
-            if "has_tests" in ingestion_info
-            else metadata_summary.get("has_tests", False)
-        )
+
         raw_frameworks = (
             ingestion_info.get("test_frameworks")
             or metadata_summary.get("test_frameworks")
+            or metadata_summary.get("detected_test_frameworks")
             or []
         )
         test_frameworks = [str(fw) for fw in raw_frameworks]
+
+        if "has_tests" in ingestion_info:
+            has_tests = bool(ingestion_info["has_tests"])
+        elif "has_tests" in metadata_summary:
+            has_tests = bool(metadata_summary["has_tests"])
+        elif "tests_detected" in metadata_summary:
+            has_tests = bool(metadata_summary["tests_detected"])
+        else:
+            has_tests = bool(test_frameworks)
 
         repo = Repository(
             project_id=project.id,
@@ -285,7 +355,7 @@ class RepositoryService:
             source_url=source_url,
             storage_path=storage_path,
             default_branch=default_branch,
-            primary_language=primary_language,
+            primary_language=str(primary_language) if primary_language else None,
             total_files=total_files,
             has_tests=has_tests,
             test_frameworks=test_frameworks,
@@ -304,7 +374,9 @@ class RepositoryService:
         repo_name: str,
     ) -> dict[str, Any]:
         tool = self._repository_tool
-        for method_name in ("ingest_zip_bytes", "ingest_zip", "extract_zip_archive"):
+
+        # 1) Direct byte-ingestion adapters (e.g., custom stubs or future methods)
+        for method_name in ("ingest_zip_bytes", "ingest_zip"):
             fn: Callable[..., Any] | None = getattr(tool, method_name, None)
             if callable(fn):
                 result = fn(
@@ -314,9 +386,148 @@ class RepositoryService:
                 )
                 return self._normalize_ingestion_result(result)
 
-        raise RepositoryIngestionError(
-            "Configured RepositoryTool does not expose a ZIP ingestion method."
+        # 2) File-based RepositoryTool.extract_zip_archive(...)
+        extract_fn: Callable[..., Any] | None = getattr(
+            tool, "extract_zip_archive", None
         )
+        if not callable(extract_fn):
+            raise RepositoryIngestionError(
+                "Configured RepositoryTool does not expose a ZIP ingestion method."
+            )
+
+        storage_root = self._settings.repository_storage_path
+        storage_root.mkdir(parents=True, exist_ok=True)
+        unique_slug = f"{_sanitize_slug(repo_name)}_{uuid.uuid4().hex[:8]}"
+        dest_dir = storage_root / unique_slug
+
+        with tempfile.TemporaryDirectory(prefix="codeguard_upload_") as tmp_dir:
+            safe_zip_name = Path(original_filename).name or "repository.zip"
+            if not safe_zip_name.lower().endswith(".zip"):
+                safe_zip_name = f"{safe_zip_name}.zip"
+            temp_zip_path = Path(tmp_dir) / safe_zip_name
+            temp_zip_path.write_bytes(zip_bytes)
+
+            result = self._call_extract_zip_archive(
+                extract_fn,
+                zip_path=temp_zip_path,
+                dest_dir=dest_dir,
+                unique_slug=unique_slug,
+                original_filename=original_filename,
+            )
+
+        return self._normalize_ingestion_result(result, fallback_storage=dest_dir)
+
+    @staticmethod
+    def _call_extract_zip_archive(
+        extract_fn: Callable[..., Any],
+        *,
+        zip_path: Path,
+        dest_dir: Path,
+        unique_slug: str,
+        original_filename: str,
+    ) -> Any:
+        sig = inspect.signature(extract_fn)
+        pos_args: list[Any] = []
+        kwargs: dict[str, Any] = {}
+        used_zip = False
+        used_dest = False
+
+        for param in sig.parameters.values():
+            if param.kind in (
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            ):
+                continue
+
+            name_lower = param.name.lower()
+            value: Any = inspect.Parameter.empty
+
+            if name_lower in {
+                "zip_path",
+                "archive_path",
+                "zip_file_path",
+                "source_path",
+                "source_zip",
+                "file_path",
+                "archive",
+                "path",
+            } or ("zip" in name_lower and "bytes" not in name_lower):
+                value = zip_path
+                used_zip = True
+            elif name_lower in {
+                "destination_dir",
+                "destination_path",
+                "destination",
+                "target_dir",
+                "target_path",
+                "dest_dir",
+                "output_dir",
+                "extract_dir",
+                "extract_to",
+                "repository_dir",
+            } or "dir" in name_lower:
+                value = dest_dir
+                used_dest = True
+            elif name_lower in {
+                "repo_name",
+                "repository_name",
+                "destination_name",
+                "target_name",
+                "name",
+                "slug",
+            }:
+                value = unique_slug
+                used_dest = True
+            elif name_lower in {"filename", "original_filename"}:
+                value = original_filename
+            elif param.default is inspect.Parameter.empty:
+                if not used_zip:
+                    value = zip_path
+                    used_zip = True
+                elif not used_dest:
+                    value = dest_dir
+                    used_dest = True
+
+            if value is not inspect.Parameter.empty:
+                if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                    pos_args.append(value)
+                else:
+                    kwargs[param.name] = value
+
+        return extract_fn(*pos_args, **kwargs)
+
+    @staticmethod
+    def _build_safe_git_env() -> dict[str, str]:
+        """
+        Build a secret-free environment for git subprocesses while preserving
+        essential OS variables (e.g., SystemRoot on Windows) required by
+        Winsock/libcurl for DNS resolution (getaddrinfo).
+        """
+        allowed_os_keys = (
+            "PATH",
+            "SYSTEMROOT",
+            "SystemRoot",
+            "WINDIR",
+            "windir",
+            "COMSPEC",
+            "ComSpec",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "HOME",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+        )
+        safe_env: dict[str, str] = {
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ASKPASS": "echo",
+            "GCM_INTERACTIVE": "never",
+        }
+        for key in allowed_os_keys:
+            val = os.environ.get(key)
+            if val:
+                safe_env[key] = val
+        return safe_env
 
     def _invoke_git_ingestion(
         self,
@@ -325,34 +536,78 @@ class RepositoryService:
         branch: str | None,
         repo_name: str,
     ) -> dict[str, Any]:
-        tool = self._repository_tool
-        for method_name in ("clone_git_repository", "ingest_git_url", "clone_repository"):
-            fn: Callable[..., Any] | None = getattr(tool, method_name, None)
-            if callable(fn):
-                result = fn(
-                    repo_url=source_url,
-                    branch=branch,
-                    repo_name=repo_name,
-                )
-                return self._normalize_ingestion_result(result)
+        storage_root = self._settings.repository_storage_path
+        storage_root.mkdir(parents=True, exist_ok=True)
+        unique_slug = f"{_sanitize_slug(repo_name)}_{uuid.uuid4().hex[:8]}"
+        dest_dir = storage_root / unique_slug
 
-        raise RepositoryIngestionError(
-            "Configured RepositoryTool does not expose a Git clone ingestion method."
-        )
+        cmd = [
+            "git",
+            "-c",
+            "core.longpaths=true",
+            "clone",
+            "--depth",
+            "1",
+            "--single-branch",
+        ]
+        if branch:
+            cmd.extend(["--branch", branch])
+        cmd.extend(["--", source_url, str(dest_dir)])
 
-    def _normalize_ingestion_result(self, raw: Any) -> dict[str, Any]:
-        if hasattr(raw, "model_dump"):
-            data = raw.model_dump()
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+                env=self._build_safe_git_env(),
+            )
+        except FileNotFoundError as exc:
+            raise RepositoryIngestionError(
+                "Git executable was not found on the server PATH."
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            _rmtree_force(dest_dir)
+            raise RepositoryIngestionError(
+                "Git clone timed out after 120 seconds."
+            ) from exc
+
+        if proc.returncode != 0 or not dest_dir.exists():
+            _rmtree_force(dest_dir)
+            stderr_msg = (proc.stderr or proc.stdout or "").strip()
+            raise RepositoryIngestionError(
+                f"Git clone failed: {stderr_msg or f'exit code {proc.returncode}'}"
+            )
+
+        return self._normalize_ingestion_result(dest_dir, fallback_storage=dest_dir)
+    
+    def _normalize_ingestion_result(
+        self,
+        raw: Any,
+        *,
+        fallback_storage: Path | None = None,
+    ) -> dict[str, Any]:
+        if raw is None:
+            data: dict[str, Any] = {}
+        elif hasattr(raw, "model_dump"):
+            data = _to_json_safe(raw.model_dump(mode="json"))
         elif isinstance(raw, dict):
-            data = dict(raw)
-        elif isinstance(raw, Path):
+            data = _to_json_safe(dict(raw))
+        elif isinstance(raw, (Path, str)):
             data = {"storage_path": str(raw)}
         else:
             raise RepositoryIngestionError(
                 f"Unexpected RepositoryTool return type: {type(raw).__name__}"
             )
 
-        storage_path = data.get("storage_path") or data.get("repository_path")
+        storage_path = (
+            data.get("storage_path")
+            or data.get("repository_path")
+            or data.get("root_path")
+            or data.get("extracted_path")
+            or (str(fallback_storage) if fallback_storage and fallback_storage.exists() else None)
+        )
         if storage_path:
             data["storage_path"] = str(storage_path)
             if "metadata_summary" not in data:
@@ -367,9 +622,7 @@ class RepositoryService:
                 )
                 if callable(inspect_fn):
                     meta = inspect_fn(Path(storage_path))
-                    data["metadata_summary"] = (
-                        meta.model_dump() if hasattr(meta, "model_dump") else dict(meta)
-                    )
+                    data["metadata_summary"] = _to_json_safe(meta)
 
         return data
 
@@ -385,3 +638,26 @@ class RepositoryService:
             tail = tail[:-4]
         cleaned = tail.strip()
         return cleaned[:200] if cleaned else f"repo-{uuid.uuid4().hex[:8]}"
+
+    def _rmtree_force(path: Path) -> None:
+        """Remove a directory tree reliably on Windows (handles read-only .git files and >260 char paths)."""
+        import os
+        import stat
+
+        if not path.exists():
+            return
+
+        target: str | Path = path
+        if os.name == "nt":
+            resolved = str(path.resolve())
+            if not resolved.startswith("\\\\?\\"):
+                target = f"\\\\?\\{resolved}"
+
+        def _on_error(func: Any, p: str, _exc_info: Any) -> None:
+            try:
+                os.chmod(p, stat.S_IWRITE)
+                func(p)
+            except OSError:
+                pass
+
+        shutil.rmtree(target, onerror=_on_error)

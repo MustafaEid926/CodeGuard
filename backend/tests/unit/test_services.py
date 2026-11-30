@@ -387,3 +387,91 @@ def test_repository_validation_and_background_scan_failure_recording(
         failed_scan = scan_service.get_scan(db, scan_id)
         assert failed_scan.status == "failed"
         assert "Semgrep binary crashed unexpectedly" in (failed_scan.error_message or "")
+
+def test_repository_service_ingests_real_zip_via_real_repository_tool(
+    service_env,
+) -> None:
+    import io
+    import zipfile
+
+    settings, factory, _, project_id = service_env
+    repo_service = RepositoryService(settings=settings)
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("src/app.py", "def add(a, b):\n    return a + b\n")
+        zf.writestr("tests/test_app.py", "def test_add():\n    assert True\n")
+
+    with session_scope(factory) as db:
+        repo = repo_service.ingest_zip_upload(
+            db,
+            meta=RepositoryZipUploadMeta(project_id=project_id, name="real-zip-demo"),
+            zip_bytes=zip_buf.getvalue(),
+            original_filename="real-zip-demo.zip",
+        )
+        assert repo.name == "real-zip-demo"
+        assert repo.total_files >= 2
+        assert Path(repo.storage_path).is_dir()
+
+def test_scan_service_invokes_request_object_orchestrator_signature(
+    service_env,
+) -> None:
+    from pydantic import BaseModel, ConfigDict
+
+    settings, factory, storage_root, project_id = service_env
+    repo_service = RepositoryService(
+        settings=settings,
+        repository_tool=FakeRepositoryTool(storage_root),
+    )
+
+    with session_scope(factory) as db:
+        repo = repo_service.ingest_zip_upload(
+            db,
+            meta=RepositoryZipUploadMeta(project_id=project_id, name="req-obj-repo"),
+            zip_bytes=b"PK\x03\x04valid",
+        )
+        repo_id = repo.id
+
+    class DummyOrchestratorRequest(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        repository_path: Path
+        rulesets: list[str]
+        max_retries: int = 2
+
+    received: list[DummyOrchestratorRequest] = []
+
+    class DummyOrchestrator:
+        def execute(self, request: DummyOrchestratorRequest) -> dict[str, Any]:
+            received.append(request)
+            return {
+                "validation_status": "NoActionableFindings",
+                "retry_count": 0,
+                "attempts_made": 0,
+                "prioritized_vulnerabilities": [],
+                "final_report": {
+                    "findings_summary": {"total": 0, "actionable_count": 0},
+                    "verification_scope_note": "No actionable findings detected.",
+                },
+            }
+
+    scan_service = ScanService(
+        settings=settings,
+        session_factory=factory,
+        workflow_runner=DummyOrchestrator().execute,
+    )
+
+    with session_scope(factory) as db:
+        scan = scan_service.create_scan(
+            db,
+            request=ScanCreateRequest(repository_id=repo_id, rulesets=["p/security-audit"]),
+        )
+        scan_id = scan.id
+
+    scan_service.execute_scan_background(scan_id)
+
+    assert len(received) == 1
+    assert received[0].rulesets == ["p/security-audit"]
+    with session_scope(factory) as db:
+        done = scan_service.get_scan(db, scan_id)
+        assert done.status == "completed"
+        assert done.validation_status == "NoActionableFindings"

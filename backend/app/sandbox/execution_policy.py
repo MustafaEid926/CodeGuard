@@ -473,7 +473,11 @@ class SandboxExecutionPolicy:
             )
 
         if executable == "npx":
-            if len(tokens) >= 2 and tokens[1] in ALLOWED_NPX_PACKAGES:
+            allowed_npx_flags = {"--no-install", "--yes", "-y", "--quiet", "-q"}
+            idx = 1
+            while idx < len(tokens) and tokens[idx] in allowed_npx_flags:
+                idx += 1
+            if idx < len(tokens) and tokens[idx] in ALLOWED_NPX_PACKAGES:
                 return
             raise ExecutionPolicyViolationError(
                 "npx invocations in the sandbox must target 'jest' or 'vitest'."

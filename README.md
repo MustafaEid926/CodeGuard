@@ -1,432 +1,234 @@
 # CodeGuard
 
-**CodeGuard** is an AI-assisted code-security platform that analyzes software repositories, identifies vulnerabilities, researches secure-coding guidance, proposes fixes, and validates proposed patches in an isolated test environment.
+CodeGuard is an AI-assisted application security platform. It scans a repository for vulnerabilities, researches remediation guidance, proposes a patch, and checks that patch against security and regression tests inside an isolated Docker sandbox.
 
-> **Repository status:** Architecture scaffold only. This repository contains documentation and directory placeholders. It intentionally contains **no application implementation, executable code, dependencies, or generated configuration**.
+Every change stays a proposal. The original repository is never modified, and nothing is merged or deployed automatically.
 
-## 1. Product vision
+Final-year graduation project, Faculty of Science (Computer Science), Cairo University.
 
-CodeGuard helps developers and teams understand security weaknesses in their code and evaluate candidate remediations. It combines deterministic security tooling with AI-assisted analysis and patch generation.
+## What it does
 
-### Primary audiences
-- Individual developers
-- Development teams
-- Security engineers and AppSec teams
-- Engineering leads and organizations
+1. Ingest a repository from a ZIP upload or a public HTTPS Git URL.
+2. Run a baseline test pass, then a Semgrep scan.
+3. Analyze and rank the findings with an LLM agent.
+4. Retrieve remediation guidance from a Qdrant security knowledge base (RAG).
+5. Generate a patch and apply it to a temporary copy of the code.
+6. Re-run security and regression tests in a locked-down container.
+7. Evaluate the result, retry the repair up to `max_retries` (default 2), and write a report that separates verified, failed and unverified outcomes.
 
-### Core user capabilities
-1. Create or select a repository project.
-2. Provide source code through ZIP upload or a Git repository URL.
-3. Start a security scan and follow its progress.
-4. Review findings, severity, evidence, and affected code locations.
-5. Inspect relevant security guidance and references.
-6. Request a proposed patch for a selected finding.
-7. Review the patch diff before accepting or exporting it.
-8. Run security and regression validation against the proposed patch.
-9. View a report containing findings, patch status, test outcomes, and limitations.
+## Workflow
 
-### Explicit product boundaries
-- CodeGuard does not automatically merge or deploy patches.
-- The original repository is never modified by the repair workflow.
-- Uploaded code is untrusted and must be processed in an isolated environment.
-- A generated patch is not considered verified merely because an LLM produced it.
-- Reports must distinguish verified, partially verified, failed, and unverified outcomes.
-
-## 2. Technology decisions
-
-| Area | Selected technology | Responsibility |
-|---|---|---|
-| Frontend | React + TypeScript + Vite | Independent browser client |
-| Styling | Tailwind CSS | UI styling and design system |
-| Visual direction | Dark Professional Security Dashboard | Consistent security-focused interface |
-| Backend API | FastAPI | REST API and application entry point |
-| Backend architecture | MVC + Service Layer | Separation of API, persistence, and business logic |
-| ORM | SQLAlchemy | Relational persistence |
-| Database migrations | Alembic | PostgreSQL schema evolution |
-| Operational database | PostgreSQL | Users/projects/repositories/scans/findings/patches/reports |
-| Agent orchestration | LangGraph | Stateful workflow and agent coordination |
-| LLM | API-based provider abstraction | Analysis and patch-generation model access |
-| RAG vector store | Qdrant | Retrieval of security knowledge |
-| Embeddings | Pretrained embedding model | Vector representations of knowledge documents |
-| Security scanner | Semgrep | Deterministic static-analysis findings |
-| Test framework | Pytest | Automated tests and regression checks |
-| Execution sandbox | Docker | Isolated execution of untrusted repository code |
-| API validation | Pydantic | Request and response contracts |
-
-The frontend and backend are separate applications. They may live in the same Git repository (monorepo) while remaining independently structured, developed, tested, and deployable.
-
-## 3. System architecture
+Orchestration is a LangGraph state machine (`backend/app/core/langgraph/graph.py`):
 
 ```text
-┌─────────────────────────────────────────────────────────────┐
-│                    Frontend Application                     │
-│              React + TypeScript + Vite                      │
-│                                                             │
-│ Dashboard · Projects · Repository Upload · Scans            │
-│ Findings · Patch Viewer · Reports · Settings                │
-└──────────────────────────────┬──────────────────────────────┘
-                               │ HTTPS / REST API
-                               ▼
-┌─────────────────────────────────────────────────────────────┐
-│                    Backend Application                      │
-│                         FastAPI                              │
-│                                                             │
-│ Controllers / API Routes → Pydantic Schemas                 │
-│              ↓                                              │
-│           Service Layer                                     │
-│              ↓                                              │
-│  Repository · Scan · Finding · Patch · Report Services      │
-│              ↓                                              │
-│             LangGraph Workflow                              │
-│                                                             │
-│ Orchestrator                                                │
-│ ├── Security Agent                                          │
-│ ├── Research Agent                                          │
-│ ├── Repair Agent                                            │
-│ └── Testing Agent                                           │
-└──────────────┬──────────────────────┬───────────────────────┘
-               │                      │
-               ▼                      ▼
-┌────────────────────────┐  ┌────────────────────────────────┐
-│ Infrastructure & Tools │  │ Persistence                    │
-│                        │  │                                │
-│ Semgrep Scanner        │  │ PostgreSQL                     │
-│ Qdrant RAG             │  │ LangGraph Checkpointer         │
-│ Patch Engine           │  │                                │
-│ Docker Sandbox         │  └────────────────────────────────┘
-│ Pytest Runner          │
-│ Git / ZIP Handler      │
-└────────────────────────┘
+receive_repository
+  -> inspect_repository
+  -> baseline_tests
+  -> security_scan
+  -> security_analysis
+  -> research
+  -> repair
+  -> testing
+  -> evaluate_results
+       |-- verified -------------> generate_report
+       |-- retry (max_retries) --> analyze_failure -> repair
 ```
 
-### Architectural responsibilities
+Shared state (`backend/app/core/langgraph/state.py`) carries artifact paths and structured results only. Source trees stay on disk, not in the graph state.
 
-- **Frontend:** user experience, navigation, forms, visualization, progress display, and user review/approval interactions.
-- **Controllers:** HTTP routing, request handling, authentication/authorization integration, and response mapping. Controllers should remain thin.
-- **Schemas:** Pydantic request/response contracts and validation.
-- **Models:** SQLAlchemy persistence models.
-- **Services:** application use cases and business rules; coordinate repositories, scans, patches, reports, and workflows.
-- **LangGraph:** workflow state, routing, retries, and coordination of specialized agents.
-- **Agents:** focused reasoning tasks. Agents do not directly expose public HTTP endpoints.
-- **Tools:** controlled interfaces to scanners, repositories, RAG, patching, and test execution.
-- **PostgreSQL:** canonical operational records.
-- **Qdrant:** vector retrieval for security knowledge. It is not the source of truth for scan or repository records.
-- **Docker sandbox:** constrained execution boundary for untrusted source code and tests.
+## Agents and tools
 
-## 4. Multi-agent workflow
+| Component | Responsibility |
+|---|---|
+| `Orchestrator` | Builds node operations, compiles the workflow, runs it, assembles the report |
+| `SecurityAgent` | Turns Semgrep output into ranked, explained vulnerabilities |
+| `ResearchAgent` | Pulls remediation guidance from the RAG knowledge base |
+| `RepairAgent` | Generates a patch for the selected finding |
+| `TestingAgent` | Runs security and regression checks and classifies the outcome |
+| `RepositoryTool` | Validates and inspects the ingested repository |
+| `ScannerTool` | Runs the Semgrep CLI and normalizes its JSON output |
+| `RAGTool` | Queries the retriever behind a narrow interface |
+| `PatchTool` | Builds, applies and diffs patches |
+| `TestingTool` | Builds sandbox execution requests against a `SandboxRunner` |
 
-The workflow is coordinated by an Orchestrator and uses four specialized agents.
+## Stack
 
-### Orchestrator
-- Receives a scan/repair workflow request from the service layer.
-- Maintains and routes workflow state.
-- Invokes the required specialist nodes.
-- Evaluates validation results.
-- Controls bounded retries and terminal outcomes.
-- Persists workflow state through a LangGraph checkpointer.
+| Layer | Technology |
+|---|---|
+| Backend API | FastAPI, Pydantic v2, pydantic-settings |
+| Persistence | PostgreSQL, SQLAlchemy, Alembic |
+| Agent orchestration | LangGraph |
+| LLM access | LangChain `init_chat_model`, provider-agnostic (Groq, OpenAI, Gemini, Anthropic) |
+| Static analysis | Semgrep CLI |
+| Retrieval | Qdrant, Cohere embeddings |
+| Test execution | Docker sandbox image (`codeguard-sandbox:latest`), pytest, jest, vitest |
+| Frontend | React 19, TypeScript, Vite, Tailwind CSS, React Router, TanStack Query |
+| Frontend tests | Vitest, Testing Library |
 
-### Security Agent
-- Interprets Semgrep findings and relevant code context.
-- Deduplicates or groups related findings where appropriate.
-- Assesses severity and remediation priority.
-- Selects or recommends a finding for repair.
-
-### Research Agent
-- Retrieves relevant security knowledge from Qdrant.
-- Uses curated OWASP, CWE, and secure-coding material.
-- Returns relevant guidance and evidence to the repair stage.
-- Must provide traceable source references where available.
-
-### Repair Agent
-- Examines the finding, source context, and retrieved guidance.
-- Proposes a patch.
-- Applies it only to a temporary working copy.
-- Produces a reviewable diff and explanation.
-- Never changes the original repository.
-
-### Testing Agent
-- Executes configured security and regression checks in the Docker sandbox.
-- Compares post-patch outcomes with baseline results.
-- Reports pass/fail status, logs, and limitations.
-- Does not declare a patch safe if required checks were skipped or inconclusive.
-
-### Workflow
-
-1. Receive repository.
-2. Inspect and validate repository.
-3. Create an immutable working snapshot.
-4. Run baseline tests where supported.
-5. Run Semgrep security scan.
-6. Analyze findings.
-7. Retrieve security guidance from Qdrant.
-8. Generate and apply a candidate patch to a temporary copy.
-9. Run security and regression tests in Docker.
-10. Evaluate results.
-11. If validation fails, analyze the failure and retry within a strict configured limit (maximum two repair retries in v1).
-12. Generate the report.
-
-A successful security check **and** successful regression validation can result in a `VERIFIED` patch status. Incomplete evidence should produce `PARTIALLY_VERIFIED` or `UNVERIFIED`, not a success claim.
-
-## 5. Repository layout
+## Repository layout
 
 ```text
-CodeGuard/
-├── README.md
-├── docs/
-│   ├── architecture/
-│   │   ├── frontend-architecture-specification.md
-│   │   └── backend-architecture-specification.md
-│   ├── product/
-│   │   └── product-overview.md
-│   └── engineering/
-│       └── security-and-development-guidelines.md
-│
-├── frontend/
-│   ├── public/
-│   └── src/
-│       ├── app/
-│       ├── assets/
-│       ├── components/
-│       │   ├── common/
-│       │   ├── layout/
-│       │   └── ui/
-│       ├── features/
-│       │   ├── auth/
-│       │   ├── dashboard/
-│       │   ├── projects/
-│       │   ├── repositories/
-│       │   ├── scans/
-│       │   ├── findings/
-│       │   ├── patches/
-│       │   ├── reports/
-│       │   └── settings/
-│       ├── hooks/
-│       ├── lib/
-│       ├── services/
-│       ├── types/
-│       └── utils/
-│
-├── backend/
-│   ├── app/
-│   │   ├── controllers/
-│   │   ├── models/
-│   │   ├── schemas/
-│   │   ├── services/
-│   │   ├── agents/
-│   │   ├── core/
-│   │   │   └── langgraph/
-│   │   ├── tools/
-│   │   ├── rag/
-│   │   ├── sandbox/
-│   │   ├── db/
-│   │   │   └── migrations/
-│   │   ├── api/
-│   │   │   └── middleware/
-│   │   └── main.py
-│   └── tests/
-│       ├── unit/
-│       ├── integration/
-│       ├── agents/
-│       ├── security/
-│       ├── regression/
-│       └── benchmark/
-│
-├── infrastructure/
-│   ├── docker/
-│   ├── qdrant/
-│   └── postgres/
-│
-└── .gitignore
+backend/
+  app/
+    agents/        orchestrator and the four specialist agents
+    api/           exception handlers, middleware (context, headers, rate limit)
+    controllers/   routers: repositories, scans, findings, patches, reports
+    core/          settings, LLM client, LangGraph graph/nodes/workflow/state
+    db/            engine and session helpers, Alembic migrations
+    models/        SQLAlchemy models (8 tables)
+    rag/           chunking, ingestion, embeddings, Qdrant store, retriever
+    sandbox/       Docker runner, container manager, execution policy, limits
+    schemas/       Pydantic request/response contracts
+    services/      repository, scan, finding, patch, report services
+    tools/         repository, scanner, rag, patch, testing tools
+  scripts/         seed_dev_data.py
+  tests/           unit and agent tests
+frontend/
+  src/app/         providers and router
+  src/features/    dashboard, repositories, scans, findings, patches, reports, settings
+  src/services/    typed API client per resource
+  src/components/  layout shell and UI primitives
+docs/              product overview, backend and frontend specs, security guidelines
+infrastructure/    docker-compose.yml (Postgres, Qdrant, Redis)
 ```
 
-The archive contains empty directory placeholders (represented by `.gitkeep`) so the structure survives ZIP extraction. The placeholders are not implementation files.
+## Getting started
 
-### Frontend directory responsibilities
+Prerequisites: Python 3.11+, Node.js 20+, Docker, the Semgrep CLI, and Git.
 
-| Path | Purpose |
-|---|---|
-| `frontend/public/` | Static public assets served as-is |
-| `frontend/src/app/` | Application bootstrap, routing, providers, and global setup |
-| `assets/` | Imported images, icons, fonts, and static design assets |
-| `components/common/` | Reusable application-level components |
-| `components/layout/` | App shell, navigation, sidebar, header, and page layouts |
-| `components/ui/` | Primitive UI components and design-system building blocks |
-| `features/auth/` | Authentication screens and related UI |
-| `features/dashboard/` | Overview metrics, recent activity, and summary widgets |
-| `features/projects/` | Project listing, creation, details, and project-level navigation |
-| `features/repositories/` | Repository connection, ZIP upload, and repository details |
-| `features/scans/` | Scan creation, status, progress, and scan history |
-| `features/findings/` | Vulnerability list, filters, severity, and finding details |
-| `features/patches/` | Patch requests, diff viewer, validation status, and review actions |
-| `features/reports/` | Final reports and export-oriented views |
-| `features/settings/` | User and workspace settings |
-| `hooks/` | Shared React hooks |
-| `lib/` | Configured third-party libraries and low-level clients |
-| `services/` | API client and endpoint-specific communication modules |
-| `types/` | Shared TypeScript types and API contract types |
-| `utils/` | Small framework-independent frontend utilities |
+### 1. Infrastructure
 
-### Backend directory responsibilities
+```bash
+docker compose -f infrastructure/docker-compose.yml up -d
+```
 
-| Path | Purpose |
-|---|---|
-| `controllers/` | FastAPI routers/controllers; translate HTTP requests into service calls |
-| `models/` | SQLAlchemy database models |
-| `schemas/` | Pydantic request, response, and validation schemas |
-| `services/` | Business use cases and orchestration between application components |
-| `agents/` | Specialized agent role definitions and agent-level behavior |
-| `core/` | Configuration, LLM provider abstraction, and shared core facilities |
-| `core/langgraph/` | Graph construction, state definitions, nodes, and workflow routing |
-| `tools/` | Controlled adapters for repository, scanner, RAG, patch, and test tools |
-| `rag/` | Knowledge ingestion, embeddings, Qdrant integration, and retrieval |
-| `sandbox/` | Docker execution orchestration and sandbox image definition |
-| `db/` | Database base, session management, and migration location |
-| `api/` | API-level exceptions and middleware |
-| `tests/unit/` | Isolated unit tests |
-| `tests/integration/` | Cross-component and database/API integration tests |
-| `tests/agents/` | Agent and graph behavior tests |
-| `tests/security/` | Security-boundary and abuse-case tests |
-| `tests/regression/` | Regression validation tests |
-| `tests/benchmark/` | Evaluation datasets, benchmark harnesses, and metrics |
+This starts Postgres 16 (5432), Qdrant 1.13 (6333 REST, 6334 gRPC) and Redis 7 (6379), all bound to `127.0.0.1`.
 
-## 6. Database responsibilities
+### 2. Backend
 
-PostgreSQL is the source of truth for operational data.
+```bash
+cd backend
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env               # then fill in the values listed below
+alembic upgrade head
+uvicorn app.main:app --reload --port 8000
+```
 
-| Table / aggregate | Purpose |
-|---|---|
-| `users` | User accounts and identity references, if authentication is in scope |
-| `projects` | User/team-owned project grouping |
-| `repositories` | Repository metadata and source information |
-| `scans` | Scan request, lifecycle state, timestamps, and summary |
-| `vulnerabilities` | Finding identity, rule, severity, location, and evidence |
-| `patches` | Proposed changes, diff, status, and association with findings |
-| `test_results` | Baseline and post-patch validation outcomes |
-| `reports` | Final scan/repair report and evidence references |
+Build the sandbox image used for test execution:
 
-The exact relational schema, tenancy model, and authentication provider must be finalized during implementation planning. Do not duplicate Qdrant vectors in PostgreSQL unless a specific operational requirement justifies it.
+```bash
+docker build -t codeguard-sandbox:latest backend/app/sandbox
+```
 
-LangGraph checkpoint data may also use PostgreSQL through the supported checkpointer integration. Keep workflow/checkpoint tables logically separate from application domain tables.
+Optional development data (a local user and a default project):
 
-## 7. API surface (initial contract proposal)
+```bash
+python scripts/seed_dev_data.py
+```
 
-| Method | Endpoint | Purpose |
+With `DEBUG=true` and `APP_ENV` not set to `production`, the OpenAPI docs are at `http://127.0.0.1:8000/docs`. `GET /health` reports the status of Postgres, Qdrant and the Docker daemon.
+
+Dependency note: `requirements.txt` currently lists only `pydantic`, `pydantic-settings`, `langchain` and `pytest`. The backend also imports `fastapi`, `uvicorn`, `sqlalchemy`, `psycopg`, `alembic`, `langgraph`, `qdrant-client`, `cohere` (RAG embeddings), the `docker` SDK, `python-multipart` (file upload) and `httpx` (tests). Install those as well, or extend `requirements.txt` first.
+
+### 3. Frontend
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+The app runs at `http://localhost:5173`. Vite proxies `/api` and `/health` to `127.0.0.1:8000` (`frontend/vite.config.ts`), so no CORS setup is needed in development.
+
+## API
+
+All routes live under `/api/v1`.
+
+| Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/api/v1/repositories/upload` | Upload a ZIP repository |
-| `POST` | `/api/v1/repositories/github` | Register a Git repository URL |
-| `GET` | `/api/v1/repositories/{repository_id}` | Retrieve repository details |
-| `GET` | `/api/v1/repositories` | List accessible repositories |
-| `POST` | `/api/v1/scans` | Start a scan; return a scan ID quickly |
-| `GET` | `/api/v1/scans/{scan_id}` | Retrieve scan status and summary |
-| `GET` | `/api/v1/scans/{scan_id}/findings` | List scan findings |
-| `GET` | `/api/v1/findings/{finding_id}` | Retrieve finding details |
-| `POST` | `/api/v1/patches` | Request a patch for a finding |
-| `GET` | `/api/v1/patches/{patch_id}` | Retrieve patch and status |
-| `POST` | `/api/v1/patches/{patch_id}/retry` | Request a bounded repair retry |
-| `GET` | `/api/v1/reports/{report_id}` | Retrieve final report |
+| POST | `/repositories/upload` | Upload a ZIP archive (`project_id`, optional `name`, `file`) |
+| POST | `/repositories/import-git` | Shallow-clone a public HTTPS Git repository |
+| GET | `/repositories` | List repositories |
+| GET | `/repositories/{id}` | Repository detail |
+| DELETE | `/repositories/{id}` | Delete a repository |
+| POST | `/scans` | Start a scan; the run executes as a background task (202) |
+| GET | `/scans` | List scans, filter by repository and status |
+| GET | `/scans/{id}` | Scan detail with progress |
+| POST | `/scans/{id}/cancel` | Cancel a running scan |
+| GET | `/findings` | List findings |
+| GET | `/findings/scans/{scan_id}/summary` | Severity summary for a scan |
+| GET | `/findings/{id}` | Finding detail with evidence and code location |
+| PATCH | `/findings/{id}/status` | Update a finding's review status |
+| GET | `/patches` | List patches |
+| GET | `/patches/{id}` | Patch detail with diff |
+| POST | `/patches/{id}/review` | Record a review decision (accept or reject) |
+| GET | `/reports` | List reports |
+| GET | `/reports/scans/{scan_id}` | Report for a scan |
+| GET | `/reports/scans/{scan_id}/export` | Export the report as Markdown |
+| GET | `/reports/{id}` | Report by ID |
 
-These endpoints are a starting contract, not a claim that every route is already implemented. Use versioned APIs and define request/response schemas, error formats, pagination, authorization, and status enums before frontend integration.
+Every response passes through middleware that adds a request ID, security headers and a rate limit of 30 requests per minute.
 
-Long-running scans and repair workflows should be asynchronous from the client's perspective. The initial request should return an identifier; the client can poll status in v1. WebSocket or server-sent events may be added later if justified.
+## Configuration
 
-## 8. User flows
+Settings load from environment variables or `backend/.env` (see `backend/.env.example`).
 
-### Flow A — Add a repository
-1. User opens Projects or Repositories.
-2. User uploads a ZIP or provides a Git URL.
-3. Frontend validates basic input and submits it to the API.
-4. Backend validates the source, stores repository metadata, and prepares a safe workspace.
-5. Frontend displays repository details and readiness status.
+Declared in `backend/app/core/config.py`:
 
-### Flow B — Run a scan
-1. User selects a repository and starts a scan.
-2. Backend creates a scan record and queues/starts workflow execution.
-3. Frontend receives a scan ID and displays progress.
-4. User can leave and return to the scan page.
-5. On completion, the findings page becomes available.
+| Variable | Default | Notes |
+|---|---|---|
+| `APP_ENV` | `development` | `development`, `testing` or `production` |
+| `DEBUG` | `true` | Enables API docs outside production |
+| `SECRET_KEY` | empty | Required when `APP_ENV=production` |
+| `DATABASE_URL` | local Postgres | SQLAlchemy URL, `postgresql+psycopg://...` |
+| `LLM_PROVIDER` | unset | `groq`, `openai`, `gemini` or `anthropic` |
+| `LLM_MODEL` | unset | Must be set together with `LLM_PROVIDER` |
+| `LLM_API_KEY` | unset | Required for any LLM call |
+| `EMBEDDING_MODEL` | `embed-english-v3.0` | Cohere embedding model |
+| `REPOSITORY_STORAGE_PATH` | `./data/repositories` | Where ingested repositories are stored |
+| `MAX_UPLOAD_SIZE_MB` | `100` | Upload limit |
+| `DOCKER_SANDBOX_ENABLED` | `true` | Turns sandbox execution on or off |
+| `SANDBOX_NETWORK_DISABLED` | `true` | Sandbox containers run with no network |
+| `LOG_LEVEL` | `INFO` | `DEBUG` through `CRITICAL` |
 
-### Flow C — Review a finding
-1. User opens a scan's findings.
-2. User filters by severity, category, or status.
-3. User opens a finding.
-4. UI presents description, location, evidence, scanner metadata, and relevant guidance.
-5. User can request a patch.
+Read straight from the process environment, so export them in your shell rather than relying on `.env`: `QDRANT_URL` (default `http://localhost:6333`), `QDRANT_API_KEY`, `QDRANT_LOCAL_PATH`, and `COHERE_API_KEY`. Without `COHERE_API_KEY`, the scan runs with RAG retrieval disabled.
 
-### Flow D — Generate and validate a patch
-1. User requests a patch for a finding.
-2. Backend runs the repair workflow on a temporary copy.
-3. UI displays patch generation and test progress.
-4. User reviews the diff and validation results.
-5. User may export or manually apply the patch; CodeGuard does not auto-merge.
+The Qdrant collection name defaults to `security_knowledge`, and the sandbox image, timeout and resource limits default to the constants in `app/sandbox/execution_policy.py` and `app/sandbox/resource_limits.py`.
 
-### Flow E — Review report
-1. User opens the completed scan report.
-2. UI summarizes findings and remediation outcomes.
-3. Each patch is labeled with a clear verification status.
-4. User can inspect supporting evidence and test results.
+## Sandbox model
 
-## 9. Security requirements
+Test execution runs in a container built from `backend/app/sandbox/Dockerfile` and controlled by `execution_policy.py` and `resource_limits.py`:
 
-Treat every uploaded repository, archive, dependency, script, and test as untrusted.
+- Non-root user, UID/GID 65532.
+- `network_mode="none"`, read-only root filesystem, `cap_drop=["ALL"]`.
+- Limits: 1 CPU, 512 MB memory, 128 PID ceiling, 180 s timeout, 128 MB tmpfs scratch, 1 MB log cap.
+- Only allowlisted runners are accepted: pytest, unittest, npm and npx scripts, jest, vitest.
+- A sanitized environment is passed in; no application secrets reach the container.
 
-- Apply patches only to temporary working copies.
-- Never modify the original repository automatically.
-- Run untrusted code in constrained Docker containers.
-- Disable network access in the sandbox by default.
-- Run as a non-root user.
-- Never use privileged containers.
-- Never mount the host Docker socket into the sandbox.
-- Apply CPU, memory, process, disk, and execution-time limits.
-- Do not expose API keys, database credentials, or host secrets to the sandbox.
-- Use an allowlist of supported test commands and execution profiles.
-- Validate ZIP paths and reject path traversal (Zip Slip).
-- Validate Git URLs and prevent SSRF, including localhost, private, link-local, and metadata-service destinations.
-- Avoid arbitrary shell execution by agents; tools must expose narrow, validated operations.
-- Authenticate and authorize all repository, scan, finding, patch, and report access.
-- Keep audit events for security-sensitive operations.
-- Sanitize logs and reports to avoid leaking secrets found in source code.
-- Docker is a defense-in-depth boundary, not a perfect security guarantee. Document residual risk and consider stronger isolation for hostile workloads.
+## Testing
 
-## 10. Development principles for the team
+```bash
+cd backend && pytest        # unit tests and agent tests
+cd frontend && npm test     # Vitest
+```
 
-1. Frontend and backend are separate applications with explicit API contracts.
-2. Keep domain/business logic out of controllers and React presentation components.
-3. Keep agents focused; deterministic tools should perform deterministic work.
-4. Treat model output as untrusted input and validate it before use.
-5. Make workflows observable: statuses, timestamps, logs, and failure reasons.
-6. Keep operations idempotent where practical.
-7. Use explicit enums for lifecycle and verification states.
-8. Never label a patch `VERIFIED` unless the required checks actually ran and passed.
-9. Build incrementally: one feature, one test, then integrate.
-10. Update architecture docs when a technology or boundary changes.
+Backend test settings come from `backend/pyproject.toml` (`testpaths = ["tests"]`).
 
-## 11. Suggested implementation order
+## Design boundaries
 
-1. Confirm product scope, roles, and API contracts.
-2. Establish repository and frontend/backend application foundations.
-3. Implement backend persistence and repository intake.
-4. Implement frontend shell, navigation, and design system.
-5. Integrate Semgrep and persist scan results.
-6. Build Qdrant ingestion and retrieval.
-7. Add LangGraph orchestration and checkpointer.
-8. Implement patch generation and review UI.
-9. Add Docker-based baseline and post-patch testing.
-10. Complete reports, security hardening, and benchmark evaluation.
+- Findings come from a deterministic scanner first; the LLM explains and ranks them, it does not invent them.
+- A patch is a proposal. It is only reported as verified after security and regression tests pass in the sandbox.
+- Reports distinguish verified, partially verified, failed and unverified outcomes.
+- Untrusted code is always treated as untrusted, even when it comes from the user's own repository.
 
-## 12. AI-assistant implementation instructions
+## Status
 
-When this repository is provided to an AI coding assistant:
+Implemented: repository ingestion (ZIP and Git), scan orchestration with background execution, Semgrep integration, the RAG pipeline, patch generation and review, sandboxed test execution, reports with Markdown export, the React dashboard, and the test suites on both sides.
 
-- Read this README and the relevant frontend/backend specification before changing files.
-- Implement only the file or feature explicitly requested by the user.
-- Do not invent new architectural decisions where the documentation already defines them.
-- If a required decision is genuinely missing, state the options and ask before making a consequential choice.
-- Preserve the separation between `frontend/` and `backend/`.
-- Do not put frontend code in the backend application or vice versa.
-- Do not treat `.gitkeep` files as implementation.
-- Add tests for implemented behavior.
-- Update relevant documentation when contracts or architecture change.
-- Do not claim that a feature, test, sandbox boundary, or security property exists unless it has actually been implemented and verified.
+Not yet in place:
 
----
-**CodeGuard v1.0 — Architecture scaffold.**
+- Authentication routes. The `User` model, `SECRET_KEY` and token settings exist, but no auth endpoints are wired, so the API is unauthenticated today.
+- A projects router. Projects exist in the data model and are created by the seed script; repositories reference a `project_id`.
+- `requirements.txt` does not list every dependency the code imports (see the note above).

@@ -130,8 +130,6 @@ python scripts/seed_dev_data.py
 
 With `DEBUG=true` and `APP_ENV` not set to `production`, the OpenAPI docs are at `http://127.0.0.1:8000/docs`. `GET /health` reports the status of Postgres, Qdrant and the Docker daemon.
 
-Dependency note: `requirements.txt` currently lists only `pydantic`, `pydantic-settings`, `langchain` and `pytest`. The backend also imports `fastapi`, `uvicorn`, `sqlalchemy`, `psycopg`, `alembic`, `langgraph`, `qdrant-client`, `cohere` (RAG embeddings), the `docker` SDK, `python-multipart` (file upload) and `httpx` (tests). Install those as well, or extend `requirements.txt` first.
-
 ### 3. Frontend
 
 ```bash
@@ -231,4 +229,3 @@ Not yet in place:
 
 - Authentication routes. The `User` model, `SECRET_KEY` and token settings exist, but no auth endpoints are wired, so the API is unauthenticated today.
 - A projects router. Projects exist in the data model and are created by the seed script; repositories reference a `project_id`.
-- `requirements.txt` does not list every dependency the code imports (see the note above).
